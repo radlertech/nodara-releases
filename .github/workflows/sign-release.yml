@@ -1,0 +1,128 @@
+name: Sign release
+
+# Signs an unsigned worker build from the private source repository and saves it as a draft.
+# The build is treated only as data: nothing from it, or from the source repository, is run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Platform to sign
+        required: true
+        type: choice
+        options: [macos, linux, windows]
+      version:
+        description: Version, for example 0.3.0
+        required: true
+        type: string
+      build_run_id:
+        description: Run id of the release build in the source repository
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sign-release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check the build before approval
+    if: github.ref == 'refs/heads/releases'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      commit: ${{ steps.build.outputs.commit }}
+      artifact_id: ${{ steps.build.outputs.artifact_id }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Confirm the signing environment is protected
+        env:
+          REPOSITORY_TOKEN: ${{ github.token }}
+        run: python3 tools/check_build.py protection
+      - name: Check the build and show its source commit
+        id: build
+        env:
+          BUILD_TOKEN: ${{ secrets.NODARA_BUILD_TOKEN }}
+          PLATFORM: ${{ inputs.platform }}
+          VERSION: ${{ inputs.version }}
+          RUN_ID: ${{ inputs.build_run_id }}
+        run: python3 tools/check_build.py build
+
+  sign:
+    name: Sign and save a draft release
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Waits for your approval. The signing key exists only in this environment.
+    environment: release-signing
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Require both public keys
+        run: test -f keys/primary.pub.pem && test -f keys/backup.pub.pem
+      - name: Download the build that was checked
+        env:
+          GH_TOKEN: ${{ secrets.NODARA_BUILD_TOKEN }}
+          ARTIFACT_ID: ${{ needs.check.outputs.artifact_id }}
+        run: >-
+          gh api "repos/radlertech/nodara/actions/artifacts/$ARTIFACT_ID/zip"
+          > "$RUNNER_TEMP/build.zip"
+      - name: Unpack it as plain files
+        env:
+          DIGEST: ${{ needs.check.outputs.digest }}
+        run: python3 tools/check_build.py unpack "$RUNNER_TEMP/build.zip" "$RUNNER_TEMP/release"
+      - name: List the files
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+        run: >-
+          python3 tools/release_manifest.py create "$RUNNER_TEMP/release"
+          --platform "$PLATFORM" --version "$VERSION" --commit "$COMMIT"
+      - name: Sign the list
+        env:
+          SIGNING_KEY: ${{ secrets.NODARA_RELEASE_SIGNING_KEY }}
+          NODARA_RELEASE_SIGNING_PASSPHRASE: ${{ secrets.NODARA_RELEASE_SIGNING_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/signing.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          python3 tools/release_manifest.py sign "$RUNNER_TEMP/release" \
+            --key "$key" --passphrase-env NODARA_RELEASE_SIGNING_PASSPHRASE
+      # Fails if the secret is not one of the two keys that installers trust.
+      - name: Verify with the published public keys
+        run: >-
+          python3 tools/release_manifest.py verify "$RUNNER_TEMP/release"
+          --public-key keys/primary.pub.pem --public-key keys/backup.pub.pem
+      - name: Save as a draft prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLATFORM: ${{ inputs.platform }}
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ needs.check.outputs.commit }}
+        run: |
+          set -euo pipefail
+          tag="cli-$PLATFORM-v$VERSION"
+          existing="$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq '.[].tag_name')"
+          if grep -Fxq "$tag" <<<"$existing"; then
+            echo "a release or draft named $tag already exists; it will not be replaced" >&2
+            exit 1
+          fi
+          gh release create "$tag" "$RUNNER_TEMP"/release/* \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease \
+            --title "Nodara worker $VERSION for $PLATFORM" \
+            --notes "Signed Nodara worker $VERSION for $PLATFORM. Source commit $COMMIT."

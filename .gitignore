@@ -1,0 +1,3 @@
+*.key.pem
+*private*.pem
+__pycache__/
