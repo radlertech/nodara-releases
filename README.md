@@ -46,9 +46,9 @@ workflow.
 
 ## Signing a release
 
-1. In the source repository, run the release build and note its run id. (The build workflow,
-   `worker-release-build.yml`, is not written yet.) It must run from `uat` or `main` and upload one
-   artifact named `unsigned-<platform>-<version>`.
+1. In the source repository, run the release build, `worker-release-build.yml`, and note its run
+   id. It must run from `uat` or `main` and upload one artifact named
+   `unsigned-<platform>-<version>`; the workflow does both.
 2. Here: Actions → **Sign release** → Run workflow on `releases`, with the platform, version and
    run id.
 3. The first job checks the environment and the build, and shows the **source commit** in its
